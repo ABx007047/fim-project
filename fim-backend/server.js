@@ -11,11 +11,12 @@ const PORT = 8000;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TARGETS_PATH = path.join(__dirname, "targets.json");
+const LOG_PATH = path.join(__dirname, "monitor.log");
+const BASELINE_PATH = path.join(__dirname, "baseline.json");
 
 app.use(cors());
 app.use(express.json());
 
-// Helper: Ensure targets.json exists with default test_folder
 function readTargets() {
   if (!fs.existsSync(TARGETS_PATH)) {
     const defaultList = [path.resolve(__dirname, "test_folder")];
@@ -34,16 +35,13 @@ function writeTargets(list) {
   fs.writeFileSync(TARGETS_PATH, JSON.stringify(list, null, 4));
 }
 
-// 1. Read monitor.log
 app.get("/api/logs", (req, res) => {
-  const logPath = path.join(__dirname, "monitor.log");
-
-  if (!fs.existsSync(logPath)) {
+  if (!fs.existsSync(LOG_PATH)) {
     return res.json({ status: "success", data: [] });
   }
 
   try {
-    const rawData = fs.readFileSync(logPath, "utf8");
+    const rawData = fs.readFileSync(LOG_PATH, "utf8");
     const lines = rawData.trim().split("\n").filter(Boolean);
     res.json({ status: "success", data: lines });
   } catch (error) {
@@ -52,7 +50,38 @@ app.get("/api/logs", (req, res) => {
   }
 });
 
-// 2. Trigger baseline scan
+app.delete("/api/logs", (req, res) => {
+  try {
+    fs.writeFileSync(LOG_PATH, "", "utf8");
+    res.json({ status: "success", message: "Logs cleared permanently." });
+  } catch (error) {
+    res.status(500).json({ status: "error", message: "Failed to clear logs." });
+  }
+});
+
+app.get("/api/stats", (req, res) => {
+  let trackedFiles = 0;
+  let lastScan = null;
+
+  if (fs.existsSync(BASELINE_PATH)) {
+    try {
+      const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, "utf8"));
+      trackedFiles = Object.keys(baseline).length;
+      const stats = fs.statSync(BASELINE_PATH);
+      lastScan = stats.mtime.toISOString();
+    } catch {
+      trackedFiles = 0;
+    }
+  }
+
+  res.json({
+    status: "success",
+    trackedFiles,
+    targetCount: readTargets().length,
+    lastScan,
+  });
+});
+
 app.post("/api/scan", (req, res) => {
   console.log("Triggering live baseline scan via Python...");
   exec("python baseline.py", { cwd: __dirname }, (error, stdout) => {
@@ -65,7 +94,6 @@ app.post("/api/scan", (req, res) => {
   });
 });
 
-// 3. Get all active monitored targets
 app.get("/api/targets", (req, res) => {
   const targets = readTargets().map((t) => ({
     path: t,
@@ -75,7 +103,6 @@ app.get("/api/targets", (req, res) => {
   res.json({ status: "success", data: targets });
 });
 
-// 4. Open native Windows File/Folder Explorer dialog
 app.post("/api/pick-path", (req, res) => {
   const mode = req.body?.mode === "file" ? "file" : "folder";
   exec(`python pick_path.py ${mode}`, { cwd: __dirname }, (error, stdout) => {
@@ -90,7 +117,6 @@ app.post("/api/pick-path", (req, res) => {
   });
 });
 
-// 5. Add a new file or folder path and update baseline immediately
 app.post("/api/targets", (req, res) => {
   const rawPath = req.body?.path?.trim();
   if (!rawPath) {
@@ -125,7 +151,6 @@ app.post("/api/targets", (req, res) => {
   targets.push(resolvedPath);
   writeTargets(targets);
 
-  // Immediately update baseline.json so monitor.py picks it up automatically
   exec("python baseline.py", { cwd: __dirname }, (error) => {
     if (error) {
       console.error("Baseline update warning:", error);
@@ -138,7 +163,6 @@ app.post("/api/targets", (req, res) => {
   });
 });
 
-// 6. Remove a watched file or folder
 app.delete("/api/targets", (req, res) => {
   const targetToRemove = req.body?.path;
   if (!targetToRemove) {

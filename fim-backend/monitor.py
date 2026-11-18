@@ -33,7 +33,20 @@ def load_baseline():
 
 
 baseline = load_baseline()
+current_hashes = dict(baseline)
 active_targets = [os.path.abspath(t) for t in load_targets()]
+
+last_alert_time = {}
+DEBOUNCE_SECONDS = 1.5
+
+
+def is_debounced(filepath, event_type):
+    key = (filepath, event_type)
+    now = time.time()
+    if key in last_alert_time and (now - last_alert_time[key]) < DEBOUNCE_SECONDS:
+        return True
+    last_alert_time[key] = now
+    return False
 
 
 def should_ignore(filepath):
@@ -63,9 +76,15 @@ class IntegrityHandler(FileSystemEventHandler):
         abs_path = os.path.abspath(event.src_path)
         if not is_path_tracked(abs_path) or should_ignore(abs_path):
             return
+        if is_debounced(abs_path, "created"):
+            return
+
+        new_hash = calculate_hash(abs_path)
+        if new_hash:
+            current_hashes[abs_path] = new_hash
 
         print(f"\n[ALERT] New file detected:\n{abs_path}")
-        logging.warning(f"FILE CREATED: {abs_path}")
+        logging.warning(f"FILE CREATED: {abs_path} | HASH: {new_hash or 'N/A'}")
         send_alert("File Integrity Alert", f"New file created:\n{abs_path}")
 
     def on_modified(self, event):
@@ -79,16 +98,22 @@ class IntegrityHandler(FileSystemEventHandler):
         if new_hash is None:
             return
 
-        old_hash = baseline.get(abs_path)
+        last_known_hash = current_hashes.get(abs_path)
+        if last_known_hash == new_hash:
+            return
 
-        if old_hash:
-            if old_hash != new_hash:
-                print(f"\n[ALERT] File modified!\n{abs_path}")
-                logging.warning(f"FILE MODIFIED: {abs_path}")
-                send_alert("File Integrity Alert", f"File modified:\n{abs_path}")
+        if is_debounced(abs_path, "modified"):
+            return
+
+        current_hashes[abs_path] = new_hash
+
+        if abs_path in baseline:
+            print(f"\n[ALERT] File modified!\n{abs_path}")
+            logging.warning(f"FILE MODIFIED: {abs_path} | HASH: {new_hash}")
+            send_alert("File Integrity Alert", f"File modified:\n{abs_path}")
         else:
             print(f"\n[ALERT] Unknown file modified!\n{abs_path}")
-            logging.warning(f"UNKNOWN FILE MODIFIED: {abs_path}")
+            logging.warning(f"UNKNOWN FILE MODIFIED: {abs_path} | HASH: {new_hash}")
             send_alert("File Integrity Alert", f"Unknown file modified:\n{abs_path}")
 
     def on_deleted(self, event):
@@ -97,9 +122,13 @@ class IntegrityHandler(FileSystemEventHandler):
         abs_path = os.path.abspath(event.src_path)
         if not is_path_tracked(abs_path) or should_ignore(abs_path):
             return
+        if is_debounced(abs_path, "deleted"):
+            return
+
+        current_hashes.pop(abs_path, None)
 
         print(f"\n[ALERT] File deleted!\n{abs_path}")
-        logging.warning(f"FILE DELETED: {abs_path}")
+        logging.warning(f"FILE DELETED: {abs_path} | HASH: REMOVED")
         send_alert("File Integrity Alert", f"File deleted:\n{abs_path}")
 
     def on_moved(self, event):
@@ -109,11 +138,15 @@ class IntegrityHandler(FileSystemEventHandler):
         abs_dest = os.path.abspath(event.dest_path)
         if not (is_path_tracked(abs_src) or is_path_tracked(abs_dest)):
             return
-        if should_ignore(abs_src):
+        if should_ignore(abs_src) or is_debounced(abs_src, "moved"):
             return
 
+        moved_hash = current_hashes.pop(abs_src, None) or calculate_hash(abs_dest)
+        if moved_hash:
+            current_hashes[abs_dest] = moved_hash
+
         print(f"\n[ALERT] File renamed!\nOld: {abs_src}\nNew: {abs_dest}")
-        logging.warning(f"FILE RENAMED: {abs_src} -> {abs_dest}")
+        logging.warning(f"FILE RENAMED: {abs_src} -> {abs_dest} | HASH: {moved_hash or 'N/A'}")
         send_alert("File Integrity Alert", f"File renamed:\n{abs_src}\n→\n{abs_dest}")
 
 
@@ -123,9 +156,10 @@ scheduled_watches = {}
 
 
 def sync_watches():
-    global active_targets, baseline
+    global active_targets, baseline, current_hashes
     active_targets = [os.path.abspath(t) for t in load_targets()]
     baseline = load_baseline()
+    current_hashes = dict(baseline)
 
     desired_dirs = set()
     for target in active_targets:
@@ -159,7 +193,7 @@ print("========================================")
 print("     FILE INTEGRITY MONITOR")
 print("========================================")
 print(f"Active Targets: {len(active_targets)}")
-print("Status: ACTIVE (Hot-Reload Enabled)")
+print("Status: ACTIVE (Hot-Reload + Debounce Enabled)")
 print("\nPress CTRL + C to stop monitoring.")
 
 last_targets_mtime = os.path.getmtime(TARGETS_FILE) if os.path.exists(TARGETS_FILE) else 0
