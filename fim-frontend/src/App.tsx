@@ -130,9 +130,22 @@ export default function App() {
     }
   };
 
-  const dismissEvent = useCallback((id: number) => {
-    setEvents((prev) => prev.filter((e) => e.id !== id));
-  }, []);
+  const dismissEvent = useCallback(
+    async (id: number) => {
+      // Optimistically remove from UI immediately
+      setEvents((prev) => prev.filter((e) => e.id !== id));
+
+      try {
+        await fetch(`http://localhost:8000/api/logs/${id - 1}`, {
+          method: "DELETE",
+        });
+        await fetchDashboardData();
+      } catch {
+        showToast("Failed to delete event from server log.");
+      }
+    },
+    [fetchDashboardData, showToast],
+  );
 
   const clearAllEvents = useCallback(async () => {
     try {

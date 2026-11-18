@@ -93,6 +93,41 @@ app.delete("/api/logs", (req, res) => {
     res.status(500).json({ status: "error", message: "Failed to clear logs." });
   }
 });
+// Delete a single log line by its original 0-based line index in monitor.log
+app.delete("/api/logs/:lineIndex", (req, res) => {
+  const lineIndex = parseInt(req.params.lineIndex, 10);
+  if (isNaN(lineIndex) || lineIndex < 0) {
+    return res
+      .status(400)
+      .json({ status: "error", message: "Invalid log index." });
+  }
+
+  if (!fs.existsSync(LOG_PATH)) {
+    return res.json({ status: "success", message: "Log file empty." });
+  }
+
+  try {
+    const rawData = fs.readFileSync(LOG_PATH, "utf8");
+    const lines = rawData.trim().split("\n").filter(Boolean);
+
+    if (lineIndex >= lines.length) {
+      return res
+        .status(404)
+        .json({ status: "error", message: "Log entry not found." });
+    }
+
+    lines.splice(lineIndex, 1);
+    const updatedContent = lines.length > 0 ? lines.join("\n") + "\n" : "";
+    fs.writeFileSync(LOG_PATH, updatedContent, "utf8");
+
+    res.json({ status: "success", message: "Event removed permanently." });
+  } catch (error) {
+    console.error("Error deleting single log entry:", error);
+    res
+      .status(500)
+      .json({ status: "error", message: "Failed to remove event." });
+  }
+});
 
 // 2. Real System Stats
 app.get("/api/stats", (req, res) => {
