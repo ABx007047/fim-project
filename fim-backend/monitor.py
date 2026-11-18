@@ -11,6 +11,9 @@ from alerts import send_alert
 from baseline import create_baseline, load_targets, TARGETS_FILE
 from config import BASELINE_FILE, LOG_FILE, IGNORED_EXTENSIONS
 
+EXCLUSIONS_FILE = "exclusions.json"
+STATE_FILE = "monitor_state.json"
+
 logging.basicConfig(
     filename=LOG_FILE,
     level=logging.INFO,
@@ -32,9 +35,31 @@ def load_baseline():
             return {}
 
 
+def load_exclusions():
+    if not os.path.exists(EXCLUSIONS_FILE):
+        return list(IGNORED_EXTENSIONS)
+    with open(EXCLUSIONS_FILE, "r") as f:
+        try:
+            data = json.load(f)
+            return data if isinstance(data, list) else list(IGNORED_EXTENSIONS)
+        except json.JSONDecodeError:
+            return list(IGNORED_EXTENSIONS)
+
+
+def is_monitoring_active():
+    if not os.path.exists(STATE_FILE):
+        return True
+    with open(STATE_FILE, "r") as f:
+        try:
+            return bool(json.load(f).get("active", True))
+        except json.JSONDecodeError:
+            return True
+
+
 baseline = load_baseline()
 current_hashes = dict(baseline)
 active_targets = [os.path.abspath(t) for t in load_targets()]
+exclusions = load_exclusions()
 
 last_alert_time = {}
 DEBOUNCE_SECONDS = 1.5
@@ -50,8 +75,18 @@ def is_debounced(filepath, event_type):
 
 
 def should_ignore(filepath):
-    extension = os.path.splitext(filepath)[1].lower()
-    return extension in IGNORED_EXTENSIONS
+    lower_path = filepath.lower()
+    filename = os.path.basename(lower_path)
+    ext = os.path.splitext(lower_path)[1]
+    for rule in exclusions:
+        r = rule.lower().strip()
+        if not r:
+            continue
+        if r.startswith(".") and ext == r:
+            return True
+        if filename.startswith(r) or r in lower_path:
+            return True
+    return False
 
 
 def is_path_tracked(filepath):
@@ -71,7 +106,7 @@ def is_path_tracked(filepath):
 class IntegrityHandler(FileSystemEventHandler):
 
     def on_created(self, event):
-        if event.is_directory:
+        if event.is_directory or not is_monitoring_active():
             return
         abs_path = os.path.abspath(event.src_path)
         if not is_path_tracked(abs_path) or should_ignore(abs_path):
@@ -88,7 +123,7 @@ class IntegrityHandler(FileSystemEventHandler):
         send_alert("File Integrity Alert", f"New file created:\n{abs_path}")
 
     def on_modified(self, event):
-        if event.is_directory:
+        if event.is_directory or not is_monitoring_active():
             return
         abs_path = os.path.abspath(event.src_path)
         if not is_path_tracked(abs_path) or should_ignore(abs_path):
@@ -117,7 +152,7 @@ class IntegrityHandler(FileSystemEventHandler):
             send_alert("File Integrity Alert", f"Unknown file modified:\n{abs_path}")
 
     def on_deleted(self, event):
-        if event.is_directory:
+        if event.is_directory or not is_monitoring_active():
             return
         abs_path = os.path.abspath(event.src_path)
         if not is_path_tracked(abs_path) or should_ignore(abs_path):
@@ -132,7 +167,7 @@ class IntegrityHandler(FileSystemEventHandler):
         send_alert("File Integrity Alert", f"File deleted:\n{abs_path}")
 
     def on_moved(self, event):
-        if event.is_directory:
+        if event.is_directory or not is_monitoring_active():
             return
         abs_src = os.path.abspath(event.src_path)
         abs_dest = os.path.abspath(event.dest_path)
@@ -156,10 +191,11 @@ scheduled_watches = {}
 
 
 def sync_watches():
-    global active_targets, baseline, current_hashes
+    global active_targets, baseline, current_hashes, exclusions
     active_targets = [os.path.abspath(t) for t in load_targets()]
     baseline = load_baseline()
     current_hashes = dict(baseline)
+    exclusions = load_exclusions()
 
     desired_dirs = set()
     for target in active_targets:
@@ -198,17 +234,24 @@ print("\nPress CTRL + C to stop monitoring.")
 
 last_targets_mtime = os.path.getmtime(TARGETS_FILE) if os.path.exists(TARGETS_FILE) else 0
 last_baseline_mtime = os.path.getmtime(BASELINE_FILE) if os.path.exists(BASELINE_FILE) else 0
+last_exclusions_mtime = os.path.getmtime(EXCLUSIONS_FILE) if os.path.exists(EXCLUSIONS_FILE) else 0
 
 try:
     while True:
         time.sleep(1)
         t_mtime = os.path.getmtime(TARGETS_FILE) if os.path.exists(TARGETS_FILE) else 0
         b_mtime = os.path.getmtime(BASELINE_FILE) if os.path.exists(BASELINE_FILE) else 0
+        e_mtime = os.path.getmtime(EXCLUSIONS_FILE) if os.path.exists(EXCLUSIONS_FILE) else 0
 
-        if t_mtime != last_targets_mtime or b_mtime != last_baseline_mtime:
+        if (
+            t_mtime != last_targets_mtime
+            or b_mtime != last_baseline_mtime
+            or e_mtime != last_exclusions_mtime
+        ):
             last_targets_mtime = t_mtime
             last_baseline_mtime = b_mtime
-            print("\n[SYNC] Configuration changed — reloading targets and baseline...")
+            last_exclusions_mtime = e_mtime
+            print("\n[SYNC] Configuration changed — reloading targets, exclusions, and baseline...")
             sync_watches()
 
 except KeyboardInterrupt:

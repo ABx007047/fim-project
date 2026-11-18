@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import Sidebar from "@/components/Sidebar";
+import Sidebar, { type NavTab } from "@/components/Sidebar";
 import TopBar from "@/components/TopBar";
 import StatusBanner from "@/components/StatusBanner";
 import MetricsRow from "@/components/MetricsRow";
@@ -19,9 +19,13 @@ export interface FileEvent {
 }
 
 export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const [searchQuery, setSearchQuery] = useState("");
   const [monitoring, setMonitoring] = useState(true);
   const [events, setEvents] = useState<FileEvent[]>([]);
-  const [alertCount, setAlertCount] = useState(0);
+  const [trackedFilesCount, setTrackedFilesCount] = useState(0);
+  const [targetCount, setTargetCount] = useState(0);
+  const [lastScanTime, setLastScanTime] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -29,11 +33,25 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   }, []);
 
-  const fetchLogs = useCallback(async () => {
+  const fetchDashboardData = useCallback(async () => {
     try {
-      const response = await fetch("http://localhost:8000/api/logs");
-      const res = await response.json();
-      const rawList: string[] = Array.isArray(res?.data) ? res.data : [];
+      const [logsRes, statsRes] = await Promise.all([
+        fetch("http://localhost:8000/api/logs").then((r) => r.json()),
+        fetch("http://localhost:8000/api/stats").then((r) => r.json()),
+      ]);
+
+      if (statsRes?.status === "success") {
+        setTrackedFilesCount(statsRes.trackedFiles ?? 0);
+        setTargetCount(statsRes.targetCount ?? 0);
+        setLastScanTime(statsRes.lastScan ?? null);
+        if (typeof statsRes.monitoring === "boolean") {
+          setMonitoring(statsRes.monitoring);
+        }
+      }
+
+      const rawList: string[] = Array.isArray(logsRes?.data)
+        ? logsRes.data
+        : [];
 
       const formattedList: FileEvent[] = rawList.map((logLine, index) => {
         let timestamp = "";
@@ -45,6 +63,8 @@ export default function App() {
           const parts = logLine.split(" - ");
           const timeMatch = parts[0]?.match(/\d{2}:\d{2}:\d{2}/);
           if (timeMatch) timestamp = timeMatch[0];
+
+          if (timeMatch) timestamp = timeMatch;
 
           const messagePart = parts[parts.length - 1] || "";
           const [mainPart, hashPart] = messagePart.split(" | HASH: ");
@@ -80,19 +100,35 @@ export default function App() {
         };
       });
 
-      const newestFirst = formattedList.reverse();
-      setEvents(newestFirst);
-      setAlertCount(newestFirst.length);
+      setEvents(formattedList.reverse());
     } catch (error) {
-      console.error("Error fetching backend logs:", error);
+      console.error("Error syncing dashboard data:", error);
     }
   }, []);
 
   useEffect(() => {
-    fetchLogs();
-    const interval = setInterval(fetchLogs, 2000);
+    fetchDashboardData();
+    const interval = setInterval(fetchDashboardData, 2000);
     return () => clearInterval(interval);
-  }, [fetchLogs]);
+  }, [fetchDashboardData]);
+
+  const handleToggleMonitoring = async () => {
+    const nextState = !monitoring;
+    try {
+      const res = await fetch("http://localhost:8000/api/monitoring", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: nextState }),
+      });
+      const json = await res.json();
+      if (json.status === "success") {
+        setMonitoring(nextState);
+        showToast(nextState ? "Monitoring resumed." : "Monitoring paused.");
+      }
+    } catch {
+      showToast("Failed to update monitoring state.");
+    }
+  };
 
   const dismissEvent = useCallback((id: number) => {
     setEvents((prev) => prev.filter((e) => e.id !== id));
@@ -102,7 +138,6 @@ export default function App() {
     try {
       await fetch("http://localhost:8000/api/logs", { method: "DELETE" });
       setEvents([]);
-      setAlertCount(0);
       showToast("All event logs cleared permanently.");
     } catch {
       showToast("Failed to clear server logs.");
@@ -117,6 +152,7 @@ export default function App() {
       });
       const result = await response.json();
       if (result.status === "success") {
+        await fetchDashboardData();
         showToast("Integrity baseline snapshot updated!");
       } else {
         showToast("Scan error: " + result.message);
@@ -126,29 +162,100 @@ export default function App() {
     }
   };
 
+  const handleExportReport = () => {
+    const report = {
+      exportedAt: new Date().toISOString(),
+      trackedFilesCount,
+      targetCount,
+      totalEvents: events.length,
+      events,
+    };
+    const blob = new Blob([JSON.stringify(report, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `fim-audit-report-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Audit report downloaded!");
+  };
+
+  const searchedEvents = events.filter((e) => {
+    if (!searchQuery.trim()) return true;
+    const q = searchQuery.toLowerCase();
+    return (
+      e.path.toLowerCase().includes(q) ||
+      e.hash.toLowerCase().includes(q) ||
+      e.title.toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div className="min-h-screen bg-fim-bg flex">
-      <Sidebar />
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onExportReport={handleExportReport}
+      />
       <div className="flex-1 flex flex-col min-w-0">
-        <TopBar />
+        <TopBar
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          alertCount={events.length}
+          onBellClick={() => setActiveTab("events")}
+        />
         <main className="flex-1 p-6 space-y-6 overflow-x-hidden">
-          <StatusBanner onScan={handleScanNow} />
-          <MetricsRow alertCount={alertCount} />
-          <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6">
-            <div className="space-y-6 min-w-0">
-              <TargetManager onNotify={showToast} />
-              <ActivityStream
-                events={events}
-                onDismiss={dismissEvent}
-                onClearAll={clearAllEvents}
+          <StatusBanner monitoring={monitoring} />
+          <MetricsRow
+            events={events}
+            trackedFilesCount={trackedFilesCount}
+            targetCount={targetCount}
+            lastScanTime={lastScanTime}
+          />
+
+          {activeTab === "dashboard" && (
+            <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6">
+              <div className="space-y-6 min-w-0">
+                <TargetManager onNotify={showToast} />
+                <ActivityStream
+                  events={searchedEvents}
+                  onDismiss={dismissEvent}
+                  onClearAll={clearAllEvents}
+                />
+              </div>
+              <ConfigPanel
+                monitoring={monitoring}
+                onToggleMonitoring={handleToggleMonitoring}
+                onUpdateBaseline={handleScanNow}
+                onNotify={showToast}
               />
             </div>
-            <ConfigPanel
-              monitoring={monitoring}
-              onToggleMonitoring={() => setMonitoring((m) => !m)}
-              onUpdateBaseline={handleScanNow}
+          )}
+
+          {activeTab === "events" && (
+            <ActivityStream
+              events={searchedEvents}
+              onDismiss={dismissEvent}
+              onClearAll={clearAllEvents}
             />
-          </div>
+          )}
+
+          {activeTab === "directories" && (
+            <TargetManager onNotify={showToast} />
+          )}
+
+          {activeTab === "exclusions" && (
+            <div className="max-w-xl">
+              <ConfigPanel
+                monitoring={monitoring}
+                onToggleMonitoring={handleToggleMonitoring}
+                onUpdateBaseline={handleScanNow}
+                onNotify={showToast}
+              />
+            </div>
+          )}
         </main>
       </div>
 

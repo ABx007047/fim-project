@@ -11,6 +11,8 @@ const PORT = 8000;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TARGETS_PATH = path.join(__dirname, "targets.json");
+const EXCLUSIONS_PATH = path.join(__dirname, "exclusions.json");
+const STATE_PATH = path.join(__dirname, "monitor_state.json");
 const LOG_PATH = path.join(__dirname, "monitor.log");
 const BASELINE_PATH = path.join(__dirname, "baseline.json");
 
@@ -35,17 +37,50 @@ function writeTargets(list) {
   fs.writeFileSync(TARGETS_PATH, JSON.stringify(list, null, 4));
 }
 
+function readExclusions() {
+  if (!fs.existsSync(EXCLUSIONS_PATH)) {
+    const defaultExclusions = [".tmp", ".log", ".swp", "~$"];
+    fs.writeFileSync(
+      EXCLUSIONS_PATH,
+      JSON.stringify(defaultExclusions, null, 4),
+    );
+    return defaultExclusions;
+  }
+  try {
+    const data = JSON.parse(fs.readFileSync(EXCLUSIONS_PATH, "utf8"));
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeExclusions(list) {
+  fs.writeFileSync(EXCLUSIONS_PATH, JSON.stringify(list, null, 4));
+}
+
+function readMonitorState() {
+  if (!fs.existsSync(STATE_PATH)) {
+    const initial = { active: true };
+    fs.writeFileSync(STATE_PATH, JSON.stringify(initial, null, 4));
+    return initial;
+  }
+  try {
+    return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+  } catch {
+    return { active: true };
+  }
+}
+
+// 1. Logs endpoints
 app.get("/api/logs", (req, res) => {
   if (!fs.existsSync(LOG_PATH)) {
     return res.json({ status: "success", data: [] });
   }
-
   try {
     const rawData = fs.readFileSync(LOG_PATH, "utf8");
     const lines = rawData.trim().split("\n").filter(Boolean);
     res.json({ status: "success", data: lines });
-  } catch (error) {
-    console.error("Error reading log file:", error);
+  } catch {
     res.status(500).json({ status: "error", message: "Failed to read logs" });
   }
 });
@@ -54,11 +89,12 @@ app.delete("/api/logs", (req, res) => {
   try {
     fs.writeFileSync(LOG_PATH, "", "utf8");
     res.json({ status: "success", message: "Logs cleared permanently." });
-  } catch (error) {
+  } catch {
     res.status(500).json({ status: "error", message: "Failed to clear logs." });
   }
 });
 
+// 2. Real System Stats
 app.get("/api/stats", (req, res) => {
   let trackedFiles = 0;
   let lastScan = null;
@@ -79,21 +115,28 @@ app.get("/api/stats", (req, res) => {
     trackedFiles,
     targetCount: readTargets().length,
     lastScan,
+    monitoring: readMonitorState().active,
   });
 });
 
+// 3. Toggle Active / Paused Monitoring State
+app.post("/api/monitoring", (req, res) => {
+  const active = Boolean(req.body?.active);
+  fs.writeFileSync(STATE_PATH, JSON.stringify({ active }, null, 4));
+  res.json({ status: "success", active });
+});
+
+// 4. Trigger Baseline Scan
 app.post("/api/scan", (req, res) => {
-  console.log("Triggering live baseline scan via Python...");
-  exec("python baseline.py", { cwd: __dirname }, (error, stdout) => {
+  exec("python baseline.py", { cwd: __dirname }, (error) => {
     if (error) {
-      console.error(`Error executing baseline: ${error.message}`);
       return res.status(500).json({ status: "error", message: error.message });
     }
-    console.log(`Scan output: ${stdout}`);
     res.json({ status: "success", message: "Baseline updated successfully!" });
   });
 });
 
+// 5. Monitored Targets
 app.get("/api/targets", (req, res) => {
   const targets = readTargets().map((t) => ({
     path: t,
@@ -130,7 +173,7 @@ app.post("/api/targets", (req, res) => {
     return res.status(400).json({
       status: "error",
       message:
-        "Path does not exist on this system. Check the spelling and try again.",
+        "Path does not exist on this system. Check spelling and try again.",
     });
   }
 
@@ -142,22 +185,16 @@ app.post("/api/targets", (req, res) => {
   if (alreadyExists) {
     return res
       .status(400)
-      .json({
-        status: "error",
-        message: "This file or folder is already being tracked.",
-      });
+      .json({ status: "error", message: "Already being tracked." });
   }
 
   targets.push(resolvedPath);
   writeTargets(targets);
 
-  exec("python baseline.py", { cwd: __dirname }, (error) => {
-    if (error) {
-      console.error("Baseline update warning:", error);
-    }
+  exec("python baseline.py", { cwd: __dirname }, () => {
     res.json({
       status: "success",
-      message: "Target added and baseline updated!",
+      message: "Target added!",
       path: resolvedPath,
     });
   });
@@ -170,7 +207,6 @@ app.delete("/api/targets", (req, res) => {
       .status(400)
       .json({ status: "error", message: "Target path required." });
   }
-
   const resolvedRemove = path.resolve(targetToRemove).toLowerCase();
   const updated = readTargets().filter(
     (t) => path.resolve(t).toLowerCase() !== resolvedRemove,
@@ -178,8 +214,35 @@ app.delete("/api/targets", (req, res) => {
   writeTargets(updated);
 
   exec("python baseline.py", { cwd: __dirname }, () => {
-    res.json({ status: "success", message: "Target removed from monitoring." });
+    res.json({ status: "success", message: "Target removed." });
   });
+});
+
+// 6. Exclusion Rules Endpoints
+app.get("/api/exclusions", (req, res) => {
+  res.json({ status: "success", data: readExclusions() });
+});
+
+app.post("/api/exclusions", (req, res) => {
+  const rule = req.body?.rule?.trim();
+  if (!rule) {
+    return res
+      .status(400)
+      .json({ status: "error", message: "Rule cannot be empty." });
+  }
+  const list = readExclusions();
+  if (!list.includes(rule)) {
+    list.push(rule);
+    writeExclusions(list);
+  }
+  res.json({ status: "success", data: list });
+});
+
+app.delete("/api/exclusions", (req, res) => {
+  const rule = req.body?.rule;
+  const updated = readExclusions().filter((r) => r !== rule);
+  writeExclusions(updated);
+  res.json({ status: "success", data: updated });
 });
 
 app.listen(PORT, () => {
