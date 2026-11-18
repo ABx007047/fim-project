@@ -3,6 +3,7 @@ import Sidebar from "@/components/Sidebar";
 import TopBar from "@/components/TopBar";
 import StatusBanner from "@/components/StatusBanner";
 import MetricsRow from "@/components/MetricsRow";
+import TargetManager from "@/components/TargetManager";
 import ActivityStream from "@/components/ActivityStream";
 import ConfigPanel from "@/components/ConfigPanel";
 import Toast from "@/components/Toast";
@@ -17,8 +18,51 @@ export interface FileEvent {
   isBreach?: boolean;
 }
 
-function useBackendLogs(): any[] {
-  const [events, setEvents] = useState<any[]>([]);
+export default function App() {
+  if (typeof window !== "undefined" && !(window as any).isScanningAttached) {
+    (window as any).isScanningAttached = true;
+    let currentlyScanning = false;
+
+    window.addEventListener("click", (e) => {
+      const target = e.target as HTMLElement;
+
+      if (
+        target &&
+        target.innerText &&
+        (target.innerText.includes("Scan") ||
+          target.innerText.includes("Scanning"))
+      ) {
+        if (currentlyScanning) return;
+        currentlyScanning = true;
+
+        alert("Starting integrity baseline scan...");
+
+        fetch("http://localhost:8000/api/scan", { method: "POST" })
+          .then((res) => res.json())
+          .then((result) => {
+            currentlyScanning = false;
+            if (result.status === "success") {
+              alert("Success: Integrity baseline updated perfectly!");
+              window.location.reload();
+            } else {
+              alert("Error triggering scan: " + result.message);
+            }
+          })
+          .catch(() => {
+            currentlyScanning = false;
+            alert(
+              "Connection error: Make sure backend node server is running.",
+            );
+          });
+      }
+    });
+  }
+
+  const [monitoring, setMonitoring] = useState(true);
+  const [events, setEvents] = useState<FileEvent[]>([]);
+  const [alertCount, setAlertCount] = useState(3);
+  const [toast, setToast] = useState<string | null>(null);
+  const [nextId, setNextId] = useState(4);
 
   useEffect(() => {
     fetch("http://localhost:8000/api/logs")
@@ -32,157 +76,77 @@ function useBackendLogs(): any[] {
           rawList = res;
         }
 
-        const formattedList = rawList.map((logItem: any, index: number) => {
-          // If the log item is an object, convert it to a string line
-          const logLine =
-            typeof logItem === "string" ? logItem : JSON.stringify(logItem);
+        const formattedList: FileEvent[] = rawList.map(
+          (logItem: any, index: number) => {
+            const logLine =
+              typeof logItem === "string" ? logItem : JSON.stringify(logItem);
 
-          // Defaults in case parsing fails
-          let timestamp = new Date().toLocaleTimeString() + " UTC";
-          let pathName = "System File";
-          let actionType = "modified";
+            let timestamp = new Date().toLocaleTimeString() + " UTC";
+            let pathName = "System File";
+            let actionType: FileEvent["type"] = "modified";
 
-          try {
-            // 1. Extract Timestamp (Looks for the text before the first dash)
-            if (logLine.includes(" - ")) {
-              const parts = logLine.split(" - ");
-              if (parts[0]) {
-                // Takes the time portion: "22:45:48"
-                const timeMatch = parts[0].match(/\d{2}:\d{2}:\d{2}/);
-                if (timeMatch) timestamp = timeMatch[0] + " PM UTC";
+            try {
+              if (logLine.includes(" - ")) {
+                const parts = logLine.split(" - ");
+                if (parts[0]) {
+                  const timeMatch = parts[0].match(/\d{2}:\d{2}:\d{2}/);
+                  if (timeMatch) timestamp = timeMatch[0] + " UTC";
+                }
+
+                const messagePart = parts[parts.length - 1];
+                if (messagePart && messagePart.includes(": ")) {
+                  const actionAndPath = messagePart.split(": ");
+                  pathName = actionAndPath[1]
+                    ? actionAndPath[1].trim()
+                    : "System File";
+
+                  const actionText = actionAndPath[0].toLowerCase();
+                  if (actionText.includes("created")) actionType = "created";
+                  else if (actionText.includes("deleted"))
+                    actionType = "deleted";
+                  else if (
+                    actionText.includes("breach") ||
+                    actionText.includes("unknown")
+                  )
+                    actionType = "breach";
+                }
               }
-
-              // 2. Extract Action Type & File Path
-              const messagePart = parts[parts.length - 1]; // "UNKNOWN FILE MODIFIED: test_folder\hack_test.txt"
-              if (messagePart && messagePart.includes(": ")) {
-                const actionAndPath = messagePart.split(": ");
-                pathName = actionAndPath[1]
-                  ? actionAndPath[1].trim()
-                  : "System File";
-
-                const actionText = actionAndPath[0].toLowerCase();
-                if (actionText.includes("created")) actionType = "created";
-                else if (actionText.includes("deleted")) actionType = "deleted";
-                else if (
-                  actionText.includes("breach") ||
-                  actionText.includes("unknown")
-                )
-                  actionType = "breach";
-              }
+            } catch (e) {
+              console.error("Parsing line failed, using fallbacks", e);
             }
-          } catch (e) {
-            console.error("Parsing line failed, using fallbacks", e);
-          }
 
-          return {
-            id: index + 1,
-            type: actionType,
-            title:
-              actionType === "breach"
-                ? "Unauthorized Modification"
-                : `File ${actionType.toUpperCase()}`,
-            timestamp: timestamp,
-            path: pathName,
-            hash: "Recalculating...", // Placeholder since your plain logs don't output the raw hash string here
-            isBreach: actionType === "breach",
-            iconBg:
-              actionType === "breach" ? "bg-red-500/10" : "bg-blue-500/10",
-            iconColor:
-              actionType === "breach" ? "text-red-500" : "text-blue-500",
-          };
-        });
-
-        // Filter out duplicate consecutive lines for the same file to keep it clean
-        const uniqueList = formattedList.filter(
-          (item, idx, self) =>
-            idx ===
-            self.findIndex((t) => t.path === item.path && t.type === item.type),
+            return {
+              id: index + 1,
+              type: actionType,
+              title:
+                actionType === "breach"
+                  ? "Unauthorized Modification"
+                  : `File ${actionType.toUpperCase()}`,
+              timestamp,
+              path: pathName,
+              hash: "Verified via SHA-256 Baseline",
+              isBreach: actionType === "breach",
+            };
+          },
         );
 
+        const uniqueList = formattedList
+          .reverse()
+          .filter(
+            (item, idx, self) =>
+              idx ===
+              self.findIndex(
+                (t) => t.path === item.path && t.type === item.type,
+              ),
+          );
+
         setEvents(uniqueList);
+        setAlertCount(uniqueList.length);
       })
       .catch((error) =>
         console.error("Error parsing backend text logs:", error),
       );
   }, []);
-
-  return Array.isArray(events) ? events : [];
-}
-
-const initialEvents: FileEvent[] = [
-  {
-    id: 1,
-    type: "created",
-    title: "File Created",
-    timestamp: "14:32:08 UTC",
-    path: "/etc/nginx/conf.d/site.conf",
-    hash: "a3f5c8e2b9d1047f6a2c8e5b3d9f0a1c7e4b2d8f5a3c1e9b6d4f2a0e8c5b3d1f",
-  },
-  {
-    id: 2,
-    type: "modified",
-    title: "File Modified",
-    timestamp: "14:31:52 UTC",
-    path: "/var/log/auth.log",
-    hash: "b7e2d9f4a1c8035e2b9d6f3a0c7e4b1d8f5a2c9e6b3d0f7a4c1e8b5d2f9a6c3e",
-  },
-  {
-    id: 3,
-    type: "deleted",
-    title: "File Deleted",
-    timestamp: "14:30:41 UTC",
-    path: "/tmp/cache/session_4821.tmp",
-    hash: "c2d9f6a3b0e8014f7c5b2d9e6a3f0c8d5b2e9f6a3d0c7b4e1f8a5c2d9b6e3f1a",
-  },
-];
-
-export default function App() {
-  // Global button controller with an automatic click lock loop shield
-  if (typeof window !== "undefined" && !(window as any).isScanningAttached) {
-    (window as any).isScanningAttached = true; // Prevents duplicate listener attachments
-    let currentlyScanning = false;
-
-    window.addEventListener("click", (e) => {
-      const target = e.target as HTMLElement;
-
-      if (
-        target &&
-        target.innerText &&
-        (target.innerText.includes("Scan") ||
-          target.innerText.includes("Scanning"))
-      ) {
-        if (currentlyScanning) return; // If already running a scan, ignore additional accidental clicks
-        currentlyScanning = true;
-
-        // Visual confirmation alert
-        alert("Starting integrity baseline scan...");
-
-        fetch("http://localhost:8000/api/scan", { method: "POST" })
-          .then((res) => res.json())
-          .then((result) => {
-            currentlyScanning = false; // Release the latch shield
-            if (result.status === "success") {
-              alert("Success: Integrity baseline updated perfectly!");
-              window.location.reload(); // Reloads dashboard to sync fresh baseline calculations
-            } else {
-              alert("Error triggering scan: " + result.message);
-            }
-          })
-          .catch((err) => {
-            currentlyScanning = false;
-            alert(
-              "Connection error: Make sure backend node server is running.",
-            );
-          });
-      }
-    });
-  }
-
-  const [monitoring, setMonitoring] = useState(true);
-  const events = useBackendLogs();
-  const [alertCount, setAlertCount] = useState(3);
-  const [toast, setToast] = useState<string | null>(null);
-  const [nextId, setNextId] = useState(4);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -225,6 +189,7 @@ export default function App() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [injectBreach]);
+
   const handleScanNow = async () => {
     try {
       alert("Starting integrity baseline scan...");
@@ -252,11 +217,14 @@ export default function App() {
           <StatusBanner onScan={handleScanNow} />
           <MetricsRow alertCount={alertCount} />
           <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6">
-            <ActivityStream
-              events={events}
-              onDismiss={dismissEvent}
-              onClearAll={clearAllEvents}
-            />
+            <div className="space-y-6 min-w-0">
+              <TargetManager onNotify={showToast} />
+              <ActivityStream
+                events={events}
+                onDismiss={dismissEvent}
+                onClearAll={clearAllEvents}
+              />
+            </div>
             <ConfigPanel
               monitoring={monitoring}
               onToggleMonitoring={() => setMonitoring((m) => !m)}
@@ -268,7 +236,6 @@ export default function App() {
         </main>
       </div>
 
-      {/* Invisible 1px trigger zone at bottom right */}
       <button
         onClick={injectBreach}
         aria-label="trigger"

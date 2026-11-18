@@ -8,17 +8,8 @@ from watchdog.events import FileSystemEventHandler
 
 from hash_utils import calculate_hash
 from alerts import send_alert
-from config import (
-    MONITORED_FOLDER,
-    BASELINE_FILE,
-    LOG_FILE,
-    IGNORED_EXTENSIONS
-)
-
-
-# -----------------------------
-# Logging Configuration
-# -----------------------------
+from baseline import create_baseline, load_targets, TARGETS_FILE
+from config import BASELINE_FILE, LOG_FILE, IGNORED_EXTENSIONS
 
 logging.basicConfig(
     filename=LOG_FILE,
@@ -26,198 +17,169 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-
-# -----------------------------
-# Load Baseline
-# -----------------------------
-
+load_targets()
 if not os.path.exists(BASELINE_FILE):
-    print("ERROR: baseline.json not found.")
-    print("Run baseline.py first.")
-    exit()
-
-with open(BASELINE_FILE, "r") as file:
-    baseline = json.load(file)
+    create_baseline()
 
 
-# -----------------------------
-# Helper Function
-# -----------------------------
+def load_baseline():
+    if not os.path.exists(BASELINE_FILE):
+        return {}
+    with open(BASELINE_FILE, "r") as file:
+        try:
+            return json.load(file)
+        except json.JSONDecodeError:
+            return {}
+
+
+baseline = load_baseline()
+active_targets = [os.path.abspath(t) for t in load_targets()]
+
 
 def should_ignore(filepath):
-
     extension = os.path.splitext(filepath)[1].lower()
-
     return extension in IGNORED_EXTENSIONS
 
 
-# -----------------------------
-# File Event Handler
-# -----------------------------
+def is_path_tracked(filepath):
+    abs_path = os.path.abspath(filepath)
+    for target in active_targets:
+        if os.path.isfile(target) and abs_path == target:
+            return True
+        if os.path.isdir(target):
+            try:
+                if os.path.commonpath([abs_path, target]) == target:
+                    return True
+            except ValueError:
+                continue
+    return False
+
 
 class IntegrityHandler(FileSystemEventHandler):
 
-    # -------------------------
-    # File Created
-    # -------------------------
-
     def on_created(self, event):
-
         if event.is_directory:
             return
-
-        if should_ignore(event.src_path):
+        abs_path = os.path.abspath(event.src_path)
+        if not is_path_tracked(abs_path) or should_ignore(abs_path):
             return
 
-        print(f"\n[ALERT] New file detected:")
-        print(event.src_path)
-
-        logging.warning(
-            f"FILE CREATED: {event.src_path}"
-        )
-
-        send_alert(
-            "File Integrity Alert",
-            f"New file created:\n{event.src_path}"
-        )
-
-
-    # -------------------------
-    # File Modified
-    # -------------------------
+        print(f"\n[ALERT] New file detected:\n{abs_path}")
+        logging.warning(f"FILE CREATED: {abs_path}")
+        send_alert("File Integrity Alert", f"New file created:\n{abs_path}")
 
     def on_modified(self, event):
-
         if event.is_directory:
             return
-
-        if should_ignore(event.src_path):
+        abs_path = os.path.abspath(event.src_path)
+        if not is_path_tracked(abs_path) or should_ignore(abs_path):
             return
 
-        new_hash = calculate_hash(event.src_path)
-
+        new_hash = calculate_hash(abs_path)
         if new_hash is None:
             return
 
-        old_hash = baseline.get(event.src_path)
+        old_hash = baseline.get(abs_path)
 
-        # Existing file
         if old_hash:
-
             if old_hash != new_hash:
-
-                print("\n[ALERT] File modified!")
-                print(event.src_path)
-
-                logging.warning(
-                    f"FILE MODIFIED: {event.src_path}"
-                )
-
-                send_alert(
-                    "File Integrity Alert",
-                    f"File modified:\n{event.src_path}"
-                )
-
+                print(f"\n[ALERT] File modified!\n{abs_path}")
+                logging.warning(f"FILE MODIFIED: {abs_path}")
+                send_alert("File Integrity Alert", f"File modified:\n{abs_path}")
         else:
-
-            print("\n[ALERT] Unknown file modified!")
-            print(event.src_path)
-
-            logging.warning(
-                f"UNKNOWN FILE MODIFIED: {event.src_path}"
-            )
-
-            send_alert(
-                "File Integrity Alert",
-                f"Unknown file modified:\n{event.src_path}"
-            )
-
-
-    # -------------------------
-    # File Deleted
-    # -------------------------
+            print(f"\n[ALERT] Unknown file modified!\n{abs_path}")
+            logging.warning(f"UNKNOWN FILE MODIFIED: {abs_path}")
+            send_alert("File Integrity Alert", f"Unknown file modified:\n{abs_path}")
 
     def on_deleted(self, event):
-
         if event.is_directory:
             return
-
-        if should_ignore(event.src_path):
+        abs_path = os.path.abspath(event.src_path)
+        if not is_path_tracked(abs_path) or should_ignore(abs_path):
             return
 
-        print("\n[ALERT] File deleted!")
-        print(event.src_path)
-
-        logging.warning(
-            f"FILE DELETED: {event.src_path}"
-        )
-
-        send_alert(
-            "File Integrity Alert",
-            f"File deleted:\n{event.src_path}"
-        )
-
-
-    # -------------------------
-    # File Renamed
-    # -------------------------
+        print(f"\n[ALERT] File deleted!\n{abs_path}")
+        logging.warning(f"FILE DELETED: {abs_path}")
+        send_alert("File Integrity Alert", f"File deleted:\n{abs_path}")
 
     def on_moved(self, event):
-
         if event.is_directory:
             return
-
-        if should_ignore(event.src_path):
+        abs_src = os.path.abspath(event.src_path)
+        abs_dest = os.path.abspath(event.dest_path)
+        if not (is_path_tracked(abs_src) or is_path_tracked(abs_dest)):
+            return
+        if should_ignore(abs_src):
             return
 
-        print("\n[ALERT] File renamed!")
-        print(f"Old: {event.src_path}")
-        print(f"New: {event.dest_path}")
+        print(f"\n[ALERT] File renamed!\nOld: {abs_src}\nNew: {abs_dest}")
+        logging.warning(f"FILE RENAMED: {abs_src} -> {abs_dest}")
+        send_alert("File Integrity Alert", f"File renamed:\n{abs_src}\n→\n{abs_dest}")
 
-        logging.warning(
-            f"FILE RENAMED: {event.src_path} -> {event.dest_path}"
-        )
-
-        send_alert(
-            "File Integrity Alert",
-            f"File renamed:\n{event.src_path}\n→\n{event.dest_path}"
-        )
-
-
-# -----------------------------
-# Start Monitoring
-# -----------------------------
-
-event_handler = IntegrityHandler()
 
 observer = Observer()
+event_handler = IntegrityHandler()
+scheduled_watches = {}
 
-observer.schedule(
-    event_handler,
-    MONITORED_FOLDER,
-    recursive=True
-)
 
+def sync_watches():
+    global active_targets, baseline
+    active_targets = [os.path.abspath(t) for t in load_targets()]
+    baseline = load_baseline()
+
+    desired_dirs = set()
+    for target in active_targets:
+        if not os.path.exists(target):
+            continue
+        if os.path.isfile(target):
+            desired_dirs.add(os.path.dirname(target))
+        elif os.path.isdir(target):
+            desired_dirs.add(target)
+
+    for watched_dir in list(scheduled_watches.keys()):
+        if watched_dir not in desired_dirs:
+            observer.unschedule(scheduled_watches.pop(watched_dir))
+            print(f"[INFO] Stopped watching: {watched_dir}")
+
+    for d in desired_dirs:
+        if d not in scheduled_watches and os.path.exists(d):
+            is_recursive = any(
+                os.path.isdir(t) and os.path.abspath(t) == d for t in active_targets
+            )
+            scheduled_watches[d] = observer.schedule(
+                event_handler, d, recursive=is_recursive
+            )
+            print(f"[INFO] Now watching: {d}")
+
+
+sync_watches()
 observer.start()
 
 print("========================================")
 print("     FILE INTEGRITY MONITOR")
 print("========================================")
-print(f"Monitoring folder: {MONITORED_FOLDER}")
-print("Status: ACTIVE")
+print(f"Active Targets: {len(active_targets)}")
+print("Status: ACTIVE (Hot-Reload Enabled)")
 print("\nPress CTRL + C to stop monitoring.")
 
-try:
+last_targets_mtime = os.path.getmtime(TARGETS_FILE) if os.path.exists(TARGETS_FILE) else 0
+last_baseline_mtime = os.path.getmtime(BASELINE_FILE) if os.path.exists(BASELINE_FILE) else 0
 
+try:
     while True:
         time.sleep(1)
+        t_mtime = os.path.getmtime(TARGETS_FILE) if os.path.exists(TARGETS_FILE) else 0
+        b_mtime = os.path.getmtime(BASELINE_FILE) if os.path.exists(BASELINE_FILE) else 0
+
+        if t_mtime != last_targets_mtime or b_mtime != last_baseline_mtime:
+            last_targets_mtime = t_mtime
+            last_baseline_mtime = b_mtime
+            print("\n[SYNC] Configuration changed — reloading targets and baseline...")
+            sync_watches()
 
 except KeyboardInterrupt:
-
     print("\nStopping monitor...")
-
     observer.stop()
 
 observer.join()
-
 print("Monitor stopped.")
